@@ -44,11 +44,11 @@ def fit(mask):
         "coefficients": {},
     }
     index = np.flatnonzero(mask)
-    beta = np.zeros(12)
+    beta = np.zeros(hotness.N)
     for q in hotness.QUANTILES:
         for iteration in range(300):
-            A = np.eye(12) * 1e-8
-            b = np.zeros(12)
+            A = np.eye(hotness.N) * 1e-8 + hotness.smoothing()
+            b = np.zeros(hotness.N)
             for start in range(0, len(index), CHUNK):
                 part = index[start:start + CHUNK]
                 X = hotness.design(viewers[part], age[part], params)
@@ -125,15 +125,16 @@ for ax, q, title in zip(axes, hotness.QUANTILES, ("typical", "hot", "exploding")
     for colour, a_lo, a_hi in zip(("red", "orange", "green", "blue", "purple"),
                                   age_bands, age_bands[1:]):
         band = (age / 60 >= a_lo) & (age / 60 < a_hi)
-        xs, dots = [], []
+        xs, dots, ages = [], [], []
         for s_lo, s_hi in zip(edges, edges[1:]):
             cell = band & (viewers >= s_lo) & (viewers < s_hi)
             if cell.sum() >= 200:
                 xs.append(np.median(viewers[cell]))
+                ages.append(np.median(age[cell]))
                 dots.append(weighted_quantile(y[cell], weight[cell], q))
         if xs:
             xs = np.array(xs)
-            typical_age = np.full(len(xs), np.median(age[band]))
+            typical_age = np.array(ages)
             curve = hotness.lines(xs, typical_age, final)[:, hotness.QUANTILES.index(q)]
             ax.scatter(xs, dots, color=colour, s=15)
             ax.plot(xs, curve, color=colour, label=f"{a_lo}-{a_hi} min")

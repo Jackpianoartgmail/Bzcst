@@ -4,15 +4,27 @@ import numpy as np
 QUANTILES = (0.5, 0.9, 0.99)
 
 
+SIZE_KNOTS = np.linspace(0, 4, 9)    # log10 viewers: 1 to 10,000
+AGE_KNOTS = np.array([-0.6, -0.3, 0.0, 0.3, 0.6, 0.9, 1.2, 1.5, 1.8])   # log10 minutes
+N = len(SIZE_KNOTS) * len(AGE_KNOTS)
+
+
+def hats(values, knots):
+    return np.column_stack([np.interp(values, knots, row) for row in np.eye(len(knots))])
+
+
 def design(viewers, age_s, params):
-    """Smooth surface: cubic in size, quadratic in age, with interactions."""
-    size = np.log10(np.maximum(viewers, 1))
-    age = np.log10(np.maximum(age_s / 60, 0.25))
-    size = np.clip(size, *params["size_range"])
-    age = np.clip(age, *params["age_range"])
-    u = (size - params["size_mean"]) / params["size_sd"]
-    v = (age - params["age_mean"]) / params["age_sd"]
-    return np.column_stack([u ** i * v ** j for i in range(4) for j in range(3)])
+    size = hats(np.log10(np.maximum(viewers, 1)), SIZE_KNOTS)
+    age = hats(np.log10(np.maximum(age_s / 60, 0.25)), AGE_KNOTS)
+    return (size[:, :, None] * age[:, None, :]).reshape(len(size), N)
+
+
+def smoothing(strength=1.0):
+    """Stops the surface wiggling, and fills in areas with little data."""
+    ns, na = len(SIZE_KNOTS), len(AGE_KNOTS)
+    a = np.kron(np.diff(np.eye(ns), 2, axis=0), np.eye(na))
+    b = np.kron(np.eye(ns), np.diff(np.eye(na), 2, axis=0))
+    return strength * (a.T @ a + b.T @ b)
 
 
 def lines(viewers, age_s, model):
