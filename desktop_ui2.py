@@ -94,7 +94,6 @@ RISING_MIN_GAIN = 30
 ROCKET_MIN_VIEWERS = 50
 PROVISIONAL_ROCKET_VIEWERS = 200
 PROVISIONAL_ROCKET_AGE = 300
-ALLOWED_LINK_DOMAINS = ("tiktok.com", "buzzcast.com", "buzzcast.info")
 STATS_BRACKETS = ("Absolute", "1-shot", "0-5m", "5-15m", "15-60m", "60m+")
 # Blacklist copied from Ardebug.py. Case-sensitive substring match. BuzzCast only.
 BLACKLISTED_WORDS = [
@@ -505,9 +504,6 @@ def open_url_in_existing_chrome(url, new_window=False):
     parsed = urllib.parse.urlsplit(url or "")
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         raise ValueError("This stream has no link to open.")
-    host = (parsed.hostname or "").lower()
-    if not any(host == d or host.endswith("." + d) for d in ALLOWED_LINK_DOMAINS):
-        raise ValueError(f"Blocked link to an unexpected site: {host}")
     executable = visible_chrome_executable()
     if not executable:
         raise RuntimeError("Open a Chrome window first; no new window was launched.")
