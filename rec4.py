@@ -416,6 +416,8 @@ class App:
         self.window = user32.GetAncestor(root.winfo_id(), 2)
         self.check_ffmpeg()
         self.recover()
+        # Chrome windows already open at launch are ignored; only windows opened after this are loaded.
+        self.baseline = set(chrome_windows())
         self.tick()
     def save(self):
         keys = ("ffmpeg", "folder", "fps", "size", "sound", "words")
@@ -640,6 +642,7 @@ class App:
         try:
             windows = chrome_windows()
             self.hidden &= set(windows)
+            self.baseline &= set(windows)   # forget launch-time windows once they close
             words = [w.strip().lower() for w in self.words.get().split(",") if w.strip()]
             def filtered(title):
                 return any(w in title.lower() for w in words)
@@ -659,7 +662,7 @@ class App:
                     row.hwnd = None
             used = {r.hwnd for r in self.rows}
             for hwnd, title in windows.items():
-                if hwnd not in used and hwnd not in self.hidden and not filtered(title):
+                if hwnd not in used and hwnd not in self.hidden and hwnd not in self.baseline and not filtered(title):
                     row = Row(self, title, hwnd)
                     row.auto = True           # start recording right away
                     self.rows.append(row)
