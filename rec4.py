@@ -70,6 +70,11 @@ def chrome_windows():
         return True
     user32.EnumWindows(visit, 0)
     return found
+def live_title(hwnd):
+    """The window's current title, read right now; '' while Chrome has not set one yet."""
+    buf = ctypes.create_unicode_buffer(1024)
+    user32.GetWindowTextW(hwnd, buf, 1024)
+    return re.sub(r" [-–—] Google Chrome$", "", buf.value).strip()
 # ---------------- Sound (everything the PC plays) ----------------
 class Audio:
     def __init__(self, path):
@@ -171,6 +176,11 @@ class Row:
             if auto:
                 return            # e.g. minimised: retried on the next tick
             return messagebox.showerror(APP, problem)
+        title = live_title(self.hwnd)
+        if not title and auto:
+            return                # the window has no title yet; retried on the next tick
+        if title:
+            self.title = title
         try:
             folder = app.folder.get()
             os.makedirs(folder, exist_ok=True)
