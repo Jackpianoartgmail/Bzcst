@@ -70,11 +70,6 @@ def chrome_windows():
         return True
     user32.EnumWindows(visit, 0)
     return found
-def live_title(hwnd):
-    """The window's current title, read right now; '' while Chrome has not set one yet."""
-    buf = ctypes.create_unicode_buffer(1024)
-    user32.GetWindowTextW(hwnd, buf, 1024)
-    return re.sub(r" [-–—] Google Chrome$", "", buf.value).strip()
 # ---------------- Sound (everything the PC plays) ----------------
 class Audio:
     def __init__(self, path):
@@ -129,6 +124,7 @@ class Row:
         self.frames = self.bytes = self.percent = 0
         self.seconds = self.offset = 0.0
         self.cancelled = False
+        self.stamp = self.tag = ""
         self.selected = False     # picked by drag-select (pending rows only)
         self.auto = False         # waiting to start recording automatically
         self.frame = tk.Frame(app.root, bg=CARD)
@@ -176,16 +172,13 @@ class Row:
             if auto:
                 return            # e.g. minimised: retried on the next tick
             return messagebox.showerror(APP, problem)
-        title = live_title(self.hwnd)
-        if not title and auto:
-            return                # the window has no title yet; retried on the next tick
-        if title:
-            self.title = title
         try:
             folder = app.folder.get()
             os.makedirs(folder, exist_ok=True)
-            safe = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "", self.title)[:70].strip(" .") or "Chrome"
-            self.base = os.path.join(folder, f"{datetime.now():%Y-%m-%d_%H-%M-%S}_{safe}_{self.hwnd:x}")
+            # The page title is often not set yet when recording starts, so the files are
+            # named with the title once recording ends (see name_from_title).
+            self.stamp, self.tag = f"{datetime.now():%Y-%m-%d_%H-%M-%S}", f"{self.hwnd:x}"
+            self.base = os.path.join(folder, f"{self.stamp}_{self.tag}")
             self.fps = int(app.fps.get())
             self.frames = self.bytes = 0
             self.first = self.stop_time = self.audio = None
@@ -213,6 +206,25 @@ class Row:
                 self.auto, self.note, self.state = False, str(exc), "failed"
                 return
             messagebox.showerror(APP, f"Could not start recording:\n{exc}")
+    def name_from_title(self):
+        """Give the files their final name now that the latest title is known.
+        Only called after ffmpeg has exited, so nothing holds the files open."""
+        safe = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "", self.title)[:70].strip(" .") or "Chrome"
+        old, new = self.base, os.path.join(os.path.dirname(self.base), f"{self.stamp}_{safe}_{self.tag}")
+        if new == old:
+            return
+        exts = (".raw.mkv", ".raw.wav", ".raw.json", ".log")
+        moved = []
+        try:
+            for ext in exts:
+                if os.path.isfile(old + ext):
+                    os.replace(old + ext, new + ext)
+                    moved.append(ext)
+        except OSError:
+            for ext in moved:    # undo a partial rename so the files stay paired
+                os.replace(new + ext, old + ext)
+            return
+        self.base = new
     def watch(self):
         try:
             for raw in self.proc.stdout:
@@ -239,6 +251,7 @@ class Row:
             self.seconds = self.frames / self.fps
             if self.audio:
                 self.offset = max(0, ended - self.seconds - self.audio.start)
+            self.name_from_title()
             self.save_meta()
             self.state = "ask"
         except Exception as exc:
@@ -664,8 +677,9 @@ class App:
                     if row.state == "idle":
                         self.remove(row)
                     continue
+                if row.hwnd in windows:
+                    row.title = windows[row.hwnd]    # latest title; used when the files are named
                 if row.state == "idle":
-                    row.title = windows.get(row.hwnd, row.title)
                     if filtered(row.title):
                         self.remove(row)
                 elif row.state in ("done", "failed") and filtered(windows.get(row.hwnd, row.title)):
