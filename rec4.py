@@ -16,6 +16,8 @@ SIZES = {"Smallest": "34", "Balanced": "30", "Sharper": "26"}
 BG, CARD, GREY, TEXT, MUTED = "#0f1117", "#1a1d27", "#2b3040", "#eef0f6", "#8d94a8"
 RED, BLUE, GREEN, AMBER = "#d93f4c", "#3f6fe0", "#238a5c", "#f5b84b"
 BUSY = ("starting", "recording", "stopping", "queued", "processing")
+MAX_RECORDINGS = 4            # never more than this many windows being captured at once
+SELECT = "#2f4b7c"            # highlight for pending rows picked with drag-select
 try:
     ctypes.windll.shcore.SetProcessDpiAwareness(2)
 except (AttributeError, OSError):
@@ -122,10 +124,12 @@ class Row:
         self.frames = self.bytes = self.percent = 0
         self.seconds = self.offset = 0.0
         self.cancelled = False
+        self.selected = False     # picked by drag-select (pending rows only)
+        self.auto = False         # waiting to start recording automatically
         self.frame = tk.Frame(app.root, bg=CARD)
         self.buttons = tk.Frame(self.frame, bg=CARD)
         self.buttons.pack(side="right", padx=4)
-        body = tk.Frame(self.frame, bg=CARD)
+        self.body = body = tk.Frame(self.frame, bg=CARD)
         body.pack(side="left", fill="x", expand=True, padx=6, pady=2)
         self.name = tk.Label(body, bg=CARD, fg=TEXT, anchor="w", width=1, font=("Segoe UI", 9, "bold"))
         self.name.pack(fill="x")
@@ -145,10 +149,17 @@ class Row:
             except FileNotFoundError:
                 pass
     # recording
-    def record(self):
+    def record(self, auto=False):
         if self.state not in ("idle", "done", "failed") or not self.alive():
             return
+        if not auto:
+            self.auto = False     # a manual click takes over from automatic retries
         app = self.app
+        if app.recording_count() >= MAX_RECORDINGS:
+            if auto:
+                return            # stays waiting; tried again on the next tick
+            return messagebox.showerror(APP, f"{MAX_RECORDINGS} recordings are already running. "
+                                             "Stop one before starting another.")
         problem = ""
         if not app.ready:
             problem = app.banner.cget("text")
@@ -157,6 +168,8 @@ class Row:
         elif app.sound.get() and not pyaudio:
             problem = "For sound, run: python -m pip install PyAudioWPatch"
         if problem:
+            if auto:
+                return            # e.g. minimised: retried on the next tick
             return messagebox.showerror(APP, problem)
         try:
             folder = app.folder.get()
@@ -180,11 +193,15 @@ class Row:
                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log,
                     creationflags=NO_WINDOW)
             self.state = "starting"
+            self.auto = False
             threading.Thread(target=self.watch, daemon=True).start()
             app.save()
         except Exception as exc:
             if self.audio:
                 self.audio.close()
+            if auto:
+                self.auto, self.note, self.state = False, str(exc), "failed"
+                return
             messagebox.showerror(APP, f"Could not start recording:\n{exc}")
     def watch(self):
         try:
@@ -246,13 +263,7 @@ class Row:
         else:
             self.detach()
     def discard(self):
-        if messagebox.askyesno(APP, f"Permanently delete this recording?\n\n{self.title}"):
-            try:
-                self.remove_files(".raw.mkv", ".raw.wav", ".raw.json", ".log")
-                self.app.remove(self)
-                self.app.layout()
-            except OSError as exc:
-                messagebox.showerror(APP, f"Close the preview player first.\n\n{exc}")
+        self.app.delete_rows([self])
     def process(self):
         self.state = "processing"
         cmd = [self.app.ffmpeg.get(), "-hide_banner", "-nostats", "-loglevel", "warning",
@@ -298,6 +309,11 @@ class Row:
     # display
     def update(self):
         alive = self.alive()
+        if self.state != "ask":
+            self.selected = False
+        bg = SELECT if self.selected else CARD
+        for widget in (self.frame, self.buttons, self.body, self.name, self.info):
+            widget.config(bg=bg)
         key = (self.state, alive, bool(self.note))
         if key != self.shown:
             self.shown = key
@@ -389,6 +405,12 @@ class App:
         self.canvas.pack(fill="both", expand=True)
         self.canvas.bind("<Button-1>", self.focus_window)
         self.canvas.bind("<Configure>", lambda e: self.layout())
+        self.drag, self.dragging, self.overlay = None, False, None
+        root.bind_all("<ButtonPress-1>", self.drag_start, add="+")
+        root.bind_all("<B1-Motion>", self.drag_move, add="+")
+        root.bind_all("<ButtonRelease-1>", self.drag_end, add="+")
+        root.bind_all("<Button-3>", self.context_menu, add="+")
+        root.bind_all("<Escape>", lambda e: self.select_rows(set()), add="+")
         root.protocol("WM_DELETE_WINDOW", self.close)
         root.update_idletasks()
         self.window = user32.GetAncestor(root.winfo_id(), 2)
@@ -508,6 +530,105 @@ class App:
                 if user32.IsIconic(hwnd):
                     user32.ShowWindow(hwnd, 9)
                 user32.SetForegroundWindow(hwnd)
+    # ---- pending selection and batch delete ----
+    def recording_count(self):
+        return sum(r.state in ("starting", "recording", "stopping") for r in self.rows)
+    def row_box(self, row):
+        """Screen box of a row: its whole tile on the canvas, or its bar in the tray."""
+        for x, y, w, h, hwnd in self.cells:
+            if row.hwnd and hwnd == row.hwnd:
+                return self.canvas.winfo_rootx() + x, self.canvas.winfo_rooty() + y, w, h
+        f = row.frame
+        return f.winfo_rootx(), f.winfo_rooty(), f.winfo_width(), f.winfo_height()
+    def pending_at(self, left, top, right, bottom):
+        hits = []
+        for row in self.rows:
+            if row.state != "ask" or not row.frame.winfo_ismapped():
+                continue
+            x, y, w, h = self.row_box(row)
+            if x <= right and x + w >= left and y <= bottom and y + h >= top:
+                hits.append(row)
+        return hits
+    def selected_rows(self):
+        return [r for r in self.rows if r.selected and r.state == "ask"]
+    def select_rows(self, rows):
+        for row in self.rows:
+            row.selected = row in rows
+        self.layout()
+    def drag_start(self, event):
+        self.drag, self.dragging = None, False
+        if isinstance(event.widget, (tk.Button, tk.Entry, tk.Checkbutton, ttk.Combobox)):
+            return                # let buttons, the filter box and pickers work normally
+        self.drag = (event.x_root, event.y_root, bool(event.state & 0x4))   # Ctrl = add to selection
+    def drag_move(self, event):
+        if not self.drag:
+            return
+        x0, y0, _ = self.drag
+        if not self.dragging and abs(event.x_root - x0) + abs(event.y_root - y0) < 6:
+            return
+        self.dragging = True
+        left, right = sorted((x0, event.x_root))
+        top, bottom = sorted((y0, event.y_root))
+        if self.overlay is None:
+            self.overlay = tk.Toplevel(self.root)
+            self.overlay.overrideredirect(True)
+            self.overlay.attributes("-topmost", True)
+            self.overlay.attributes("-alpha", 0.35)
+            self.overlay.configure(bg="#4c7dff")
+        self.overlay.geometry(f"{max(1, right - left)}x{max(1, bottom - top)}+{left}+{top}")
+        self.overlay.lift()
+    def drag_end(self, event):
+        if self.overlay is not None:
+            self.overlay.destroy()
+            self.overlay = None
+        if not self.drag:
+            return
+        x0, y0, additive = self.drag
+        self.drag = None
+        base = set(self.selected_rows()) if additive else set()
+        if self.dragging:
+            left, right = sorted((x0, event.x_root))
+            top, bottom = sorted((y0, event.y_root))
+            self.select_rows(base | set(self.pending_at(left, top, right, bottom)))
+        elif additive:
+            under = set(self.pending_at(x0, y0, x0, y0))
+            self.select_rows(set(self.selected_rows()) ^ under)
+        else:
+            self.select_rows(set())   # plain click on empty space clears the selection
+    def context_menu(self, event):
+        under = self.pending_at(event.x_root, event.y_root, event.x_root, event.y_root)
+        if under and not under[0].selected:
+            self.select_rows({under[0]})
+        chosen = self.selected_rows()
+        if not chosen:
+            return
+        menu = tk.Menu(self.root, tearoff=0)
+        menu.add_command(label=f"Delete {len(chosen)} selected pending",
+                         command=lambda: self.delete_rows(chosen))
+        menu.add_command(label="Clear selection", command=lambda: self.select_rows(set()))
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+    def delete_rows(self, rows):
+        """Delete pending recordings at once. No per-item prompt."""
+        failed = []
+        for row in rows:
+            if row.state != "ask":
+                continue
+            try:
+                row.remove_files(".raw.mkv", ".raw.wav", ".raw.json", ".log", ".part.mp4")
+            except OSError as exc:
+                failed.append(f"{row.title}: {exc}")
+                continue
+            if row.hwnd:
+                # keep the still-open window from being picked up and recorded again
+                self.hidden.add(row.hwnd)
+            self.remove(row)
+        self.layout()
+        if failed:
+            messagebox.showerror(APP, "Could not delete some recordings. "
+                                      "Close the preview player first.\n\n" + "\n".join(failed[:10]))
     def show_hidden(self):
         self.hidden.clear()
     def clear_finished(self):
@@ -539,7 +660,12 @@ class App:
             used = {r.hwnd for r in self.rows}
             for hwnd, title in windows.items():
                 if hwnd not in used and hwnd not in self.hidden and not filtered(title):
-                    self.rows.append(Row(self, title, hwnd))
+                    row = Row(self, title, hwnd)
+                    row.auto = True           # start recording right away
+                    self.rows.append(row)
+            for row in self.rows:
+                if row.auto and row.state == "idle":
+                    row.record(auto=True)     # respects MAX_RECORDINGS; waits if full
             if not any(r.state == "processing" for r in self.rows):
                 queued = next((r for r in self.rows if r.state == "queued"), None)
                 if queued:
