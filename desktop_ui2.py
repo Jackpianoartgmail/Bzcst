@@ -23,6 +23,7 @@ from pathlib import Path
 from tkinter import messagebox, ttk
 
 HIT_VIEWERS = 100
+HIT_ODDS = 1000             # rarity odds needed for the hit sound, growing or not
 DEFAULT_REFRESH_SECONDS = 15
 MIN_REFRESH_SECONDS = 0
 # Wait after a failed pull, so a broken backend is not hammered.
@@ -52,9 +53,11 @@ FOLLOWUP_SECONDS = 1800
 EARLY_AGE_SECONDS = 600
 BASELINE_VERSION = 2
 BASELINE_DAYS = 30
-WINDOW_CACHE_TTL_SECONDS = 300
+# Baselines are built once at launch from a frozen snapshot of the database
+# and never adjusted while the app runs. Data collected during this run is
+# still written to the DB; it joins the baseline on the next launch.
+BASELINE_PRIME_MAX_AGE_SECONDS = 3600
 R2_AGE_BUCKETS = (0, 1, 2, 3, 4, 5, 7, 10, 15, 20, 30, 45, 60, 90, 150, 240)
-R2_REFRESH_SECONDS = 1800
 MIN_ACCELERATION_AGE_SECONDS = 60
 # Outcome bookkeeping is throttled so it does not delay the next pull.
 OUTCOME_INTERVAL_SECONDS = 300
@@ -779,6 +782,32 @@ class IdentityStore:
                 (creator_key, note),
             )
 
+class BaselineRow:
+    """One row of the launch-time baseline snapshot. Small and shared by every
+    window/distribution, so permanently cached baselines stay cheap."""
+    __slots__ = ("session_id", "age", "viewers", "followers", "trend_vpm", "accel", "momentum", "hour")
+    FIELDS = __slots__
+
+    def __init__(self, values):
+        for name, value in zip(self.FIELDS, values):
+            setattr(self, name, value)
+
+    def __getitem__(self, key):
+        return getattr(self, self.FIELDS[key] if isinstance(key, int) else key)
+
+
+def in_time_block(hour, block):
+    if block is None or hour is None:
+        return True
+    if block == "peak":
+        return hour >= 19 or hour < 2
+    if block == "night":
+        return 2 <= hour < 12
+    if block == "afternoon":
+        return 12 <= hour < 19
+    raise ValueError(f"Unknown time block: {block}")
+
+
 class HistoryStore:
     def __init__(self, path):
         self.path = str(path)
@@ -787,6 +816,10 @@ class HistoryStore:
         self._window_cache = {}
         self._stats_cache = {}
         self.use_window_cache = True
+        # Everything the baselines are allowed to see is older than this instant.
+        self.baseline_frozen_at = time.time()
+        self._baseline_primed = False
+        self._baseline_snapshot = {}   # source -> (rows sorted by age, ages)
         self._window_cache_hits = 0
         self._window_cache_misses = 0
         self._outcome_queue = {}  # session_id -> urgent
@@ -967,7 +1000,7 @@ class HistoryStore:
             return None
         started = time.time()
         try:
-            now = time.time()
+            now = self.baseline_frozen_at
             cutoff = now - BASELINE_DAYS * 86400
             bucket_maps = [{} for _ in R2_AGE_BUCKETS]
             latest = {}
@@ -1376,27 +1409,48 @@ class HistoryStore:
                  below["observed_at"] if below else None, feature["observed_at"]),
             )
 
+    def load_baseline_snapshot(self, db, source):
+        """Read the whole 30-day baseline ONCE, from the launch-time cut-off.
+        This is the only query that ever supplies baseline data. Rows written
+        after launch have observed_at >= baseline_frozen_at and are excluded."""
+        if source in self._baseline_snapshot:
+            return self._baseline_snapshot[source]
+        frozen = self.baseline_frozen_at
+        hour = "CAST(strftime('%H', observed_at, 'unixepoch', 'localtime') AS INTEGER)"
+        cursor = db.execute(
+            "SELECT session_id, age, viewers, followers, trend_vpm, accel, "
+            + MOMENTUM_SQL + ", " + hour + " FROM features "
+            "WHERE source=? AND age IS NOT NULL AND observed_at<? AND observed_at>=? "
+            "ORDER BY age",
+            (source, frozen, frozen - BASELINE_DAYS * 86400),
+        )
+        rows = [BaselineRow(row) for row in cursor]
+        snapshot = (rows, [row.age for row in rows])
+        self._baseline_snapshot[source] = snapshot
+        return snapshot
+
     def _window_rows(self, db, source, age, now, factor, block=None):
+        """Return one frozen baseline window. `now` is ignored on purpose:
+        windows are sliced from the launch-time snapshot, so a window built
+        later in the run is identical to one built at launch."""
         bucket = int(age // 30)
         key = (source, bucket, factor, block)
         if self.use_window_cache:
             cached = self._window_cache.get(key)
-            if cached is not None and now - cached[3] < WINDOW_CACHE_TTL_SECONDS:
+            if cached is not None:
                 self._window_cache_hits += 1
                 return cached[0], cached[1], cached[2]
         self._window_cache_misses += 1
         center = bucket * 30 + 15
         half = age_half_width(center) * factor
         low, high = max(0, center - half), center + half
-        rows = db.execute(
-            "SELECT session_id, age, viewers, followers, trend_vpm, accel, "
-            + MOMENTUM_SQL + " FROM features "
-            "WHERE source=? AND age BETWEEN ? AND ? AND observed_at<? AND observed_at>=?"
-            + _time_block_filter_sql(block),
-            (source, low, high, now, now - BASELINE_DAYS * 86400),
-        ).fetchall()
+        snapshot_rows, ages = self.load_baseline_snapshot(db, source)
+        rows = snapshot_rows[bisect_left(ages, low):bisect_right(ages, high)]
+        if block is not None:
+            rows = [row for row in rows if in_time_block(row.hour, block)]
+        frozen = self.baseline_frozen_at
         if self.use_window_cache:
-            self._window_cache[key] = (rows, low, high, now)
+            self._window_cache[key] = (rows, low, high, frozen)
         return rows, low, high
 
     def _window_stats(self, rows, key, age, signal, follower_bucket):
@@ -1406,7 +1460,10 @@ class HistoryStore:
             return cached[1:]
         center = int(age // 30) * 30 + 15
         followers = None if follower_bucket is None else 2 ** (follower_bucket / 2) - 1
-        chosen = {}
+        # Only the chosen VALUE is cached (not a (distance, value) tuple per
+        # session); distances are scratch data for the dedupe pass. Frozen
+        # baselines live for the whole run, so this keeps them compact.
+        chosen, distances = {}, {}
         for row in rows:
             value = row[signal]
             if value is None:
@@ -1416,14 +1473,58 @@ class HistoryStore:
             ):
                 continue
             distance = abs(row["age"] - center)
-            best = chosen.get(row["session_id"])
-            if best is None or distance < best[0]:
-                chosen[row["session_id"]] = (distance, value)
-        values = sorted(value for _, value in chosen.values())
+            session_id = row["session_id"]
+            best = distances.get(session_id)
+            if best is None or distance < best:
+                distances[session_id] = distance
+                chosen[session_id] = value
+        values = sorted(chosen.values())
         middle = statistics.median(values) if values else None
         mad = statistics.median(abs(item - middle) for item in values) if values else None
         self._stats_cache[key] = (rows, chosen, values, mad)
         return chosen, values, mad
+
+    BASELINE_SIGNALS = ("viewers", "trend_vpm", "accel", "momentum")
+    BASELINE_BLOCKS = ("peak", "night", "afternoon")
+
+    def prime_baselines(self, source):
+        """Build every baseline distribution once, at launch, then freeze it.
+
+        Runs on the history worker before the first pull is scored. Everything
+        here reads the same launch-time snapshot (baseline_frozen_at), so data
+        written during this run cannot shift a threshold. A key that is not
+        primed (an unusually old stream, a widened factor, a follower bucket)
+        is computed at most once later from that same frozen snapshot and then
+        cached forever - it is never recomputed.
+        """
+        if self._baseline_primed:
+            return {"elapsed": 0.0, "windows": 0, "distributions": 0, "already": True}
+        started = time.time()
+        frozen = self.baseline_frozen_at
+        blocks = (None,) + (self.BASELINE_BLOCKS if self.match_time_of_day else ())
+        windows = distributions = 0
+        with self._connect() as db:
+            snapshot_rows, _ages = self.load_baseline_snapshot(db, source)
+            max_age = min(
+                snapshot_rows[-1].age if snapshot_rows else 0,
+                BASELINE_PRIME_MAX_AGE_SECONDS,
+            )
+            for block in blocks:
+                for bucket in range(int(max_age // 30) + 1):
+                    age = bucket * 30 + 15
+                    # factor=1 is what _compare uses whenever support >= MIN_SUPPORT;
+                    # wider factors are lazily built from the same frozen snapshot.
+                    rows, _low, _high = self._window_rows(db, source, age, frozen, 1, block=block)
+                    windows += 1
+                    for signal in self.BASELINE_SIGNALS:
+                        key = (source, bucket, 1, signal, None, block)
+                        self._window_stats(rows, key, age, signal, None)
+                        distributions += 1
+        self._baseline_primed = True
+        return {
+            "elapsed": time.time() - started, "windows": windows,
+            "distributions": distributions, "already": False,
+        }
 
     def _compare(self, db, feature, signal, followers=None, block=None):
         value, age = feature[signal], feature["age"]
@@ -1441,14 +1542,14 @@ class HistoryStore:
             if support >= MIN_SUPPORT:
                 break
         # Remove this session's own value from the comparison.
-        skip = None if own is None else bisect_left(values, own[1])
+        skip = None if own is None else bisect_left(values, own)
         below = bisect_left(values, value)
         equal = bisect_right(values, value) - below
         exceeding = len(values) - below
         if own is not None:
-            below -= own[1] < value
-            equal -= own[1] == value
-            exceeding -= own[1] >= value
+            below -= own < value
+            equal -= own == value
+            exceeding -= own >= value
 
         def at(index):
             return values[index + (skip is not None and index >= skip)]
@@ -1472,7 +1573,7 @@ class HistoryStore:
         ).fetchone()
         if row is None or row["above_age"] is None:
             return None
-        age, now = row["above_age"], feature["observed_at"]
+        age, now = row["above_age"], self.baseline_frozen_at
         eligible = (
             "SELECT session_id FROM features WHERE source=? AND age<=? AND observed_at<? "
             "AND observed_at>=? AND session_id!=? AND viewers IS NOT NULL"
@@ -1494,13 +1595,8 @@ class HistoryStore:
         }
 
     def _assess(self, db, feature, block=None):
-        # Drop expired windows so memory does not grow forever.
-        if len(self._window_cache) > 500:
-            cutoff = feature["observed_at"] - WINDOW_CACHE_TTL_SECONDS
-            self._window_cache = {k: v for k, v in self._window_cache.items() if v[3] >= cutoff}
-            self._stats_cache.clear()
-        if len(self._stats_cache) > 5000 or not self.use_window_cache:
-            self._stats_cache.clear()
+        """Score an observation against baselines frozen at launch.
+        The window and stats caches are never expired or cleared here."""
         context = None
         if feature["followers"] is not None:
             context = self._compare(db, feature, "viewers", followers=feature["followers"], block=block)
@@ -1987,7 +2083,7 @@ class DesktopMonitor:
         self.after_ids = {}
         self.visible_rooms = {}
         self.hit_notified = set()
-        self.cyan_hit_notified = set()
+        self.rarity_hit_notified = set()
         self.opened_stream_demotions = {}
         self.previously_watched = {}
         self.down_strikes = {source: {} for source in SOURCES}
@@ -2067,15 +2163,12 @@ class DesktopMonitor:
 
         # One history thread per source. Scoring never delays a pull.
         self.history_queues = {}
-        self.r2_refresh_after_ids = {}
         for source in SOURCES:
             if self.histories[source]:
                 self.history_queues[source] = queue.Queue(maxsize=1)
+                # Thresholds and the R2 reference are built once, here at launch.
                 threading.Thread(target=self._history_worker, args=(source,), daemon=True).start()
                 self._start_r2_refresh(source)
-                self.r2_refresh_after_ids[source] = self.root.after(
-                    R2_REFRESH_SECONDS * 1000, self._schedule_r2_refresh, source
-                )
         threading.Thread(target=self._connect_backend, daemon=True).start()
         self.root.after(30, self._drain_ui_queue)
         self.root.after(1000, self._tick)
@@ -2409,6 +2502,14 @@ class DesktopMonitor:
 
     def _history_worker(self, source):
         store, jobs = self.histories[source], self.history_queues[source]
+        try:
+            result = store.prime_baselines(source)
+            self._diag(
+                f"{source}: baselines frozen in {result['elapsed']:.1f}s "
+                f"({result['windows']} windows, {result['distributions']} distributions)"
+            )
+        except Exception as error:
+            self._diag(f"{source}: baseline prime failed: {error}")
         while True:
             data, failure, started, blacklist, max_pages = jobs.get()
             began = time.time()
@@ -2435,14 +2536,6 @@ class DesktopMonitor:
             self._post(self._on_r2_refresh, source, result, error)
 
         threading.Thread(target=run, daemon=True).start()
-
-    def _schedule_r2_refresh(self, source):
-        if self.closed:
-            return
-        self._start_r2_refresh(source)
-        self.r2_refresh_after_ids[source] = self.root.after(
-            R2_REFRESH_SECONDS * 1000, self._schedule_r2_refresh, source
-        )
 
     def _on_r2_refresh(self, source, result, error):
         self.r2_errors[source]["baseline"] = error
@@ -2504,7 +2597,7 @@ class DesktopMonitor:
             if "emoji" in surges:
                 play_emoji_sound()
         self.deliver_alerts(source, report["alerts"])
-        self.check_cyan_hits(source)
+        self.check_rarity_hits(source)
         self.update_stats_line()
         if source == self.current_source:
             self.request_render()
@@ -2596,7 +2689,10 @@ class DesktopMonitor:
         if emoji_hit:
             play_emoji_sound()
 
-    def check_cyan_hits(self, source):
+    def check_rarity_hits(self, source):
+        """Play the hit sound for 1-in-1000+ rarity, whether the stream is growing or not.
+        Growing streams show as violet/coral in the table, so the sound cannot be tied
+        to the cyan band."""
         hits = []
         emoji_hit = False
         rows = self.state[source]["rows"]
@@ -2605,23 +2701,24 @@ class DesktopMonitor:
             identifier = room_identifier(room, stream)
             key = f"{source}:{identifier}"
             row = rows.get(identifier)
-            if not row or key in self.cyan_hit_notified:
+            if not row or key in self.rarity_hit_notified:
                 continue
             status = self._visibility(source, stream, room)
             if status == "hidden":
                 continue
             rarity = self.best_rarity(row["assessment"])[1]
-            if not rarity:
+            if not rarity or rarity["support"] is None or rarity["support"] < MIN_SUPPORT:
                 continue
-            growth = (row["features"].get("trend_vpm") or 0) > 0
-            if rarity_band(rarity["support"], rarity["exceeding"], growth) == RARITY_CYAN:
-                self.cyan_hit_notified.add(key)
-                if status == "emoji":
-                    emoji_hit = True
-                else:
-                    hits.append(identity_from_stream(source, stream, room)[1])
+            odds = (rarity["support"] + 1) / (rarity["exceeding"] + 1)
+            if odds < HIT_ODDS:
+                continue
+            self.rarity_hit_notified.add(key)
+            if status == "emoji":
+                emoji_hit = True
+            else:
+                hits.append(identity_from_stream(source, stream, room)[1])
         if hits:
-            self.hit_label.configure(text=f"{source} CYAN TOP-DWELLER: {', '.join(hits[:5])}")
+            self.hit_label.configure(text=f"{source} 1 IN {HIT_ODDS}+ HIT: {', '.join(hits[:5])}")
             play_hit_sound()
             self._bell()
         if emoji_hit:
@@ -3500,9 +3597,6 @@ class DesktopMonitor:
         self.closed = True
         for source in SOURCES:
             self._cancel_scheduled(source)
-            after_id = self.r2_refresh_after_ids.pop(source, None)
-            if after_id is not None:
-                self.root.after_cancel(after_id)
         client = self.backend or self.connecting
         if client:
             client.close()
