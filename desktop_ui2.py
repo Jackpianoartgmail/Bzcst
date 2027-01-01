@@ -24,6 +24,14 @@ from tkinter import messagebox, ttk
 
 HIT_VIEWERS = 100
 HIT_ODDS = 1000             # rarity odds needed for the hit sound, growing or not
+AVATAR_TIMEOUT_SECONDS = 5
+AVATAR_MAX_BYTES = 2_000_000
+AVATAR_DISPLAY_SIZE = 220
+AVATAR_URL_KEYS = (
+    "avatar_larger", "avatar_medium", "avatar_thumb", "avatar",
+    "profile_pic", "profile_picture", "profile_image", "picture",
+    "image_url", "image", "cover", "thumbnail", "thumb", "icon",
+)
 DEFAULT_REFRESH_SECONDS = 15
 MIN_REFRESH_SECONDS = 0
 # Wait after a failed pull, so a broken backend is not hammered.
@@ -2046,6 +2054,67 @@ class BackendClient:
                     path.unlink()
                 except OSError:
                     pass
+def avatar_url(payload):
+    """Best picture URL in a feed payload, or None. Never touches the network."""
+    candidates = []
+
+    def walk(value, depth=0):
+        if depth > 6 or len(candidates) > 200:
+            return
+        if isinstance(value, dict):
+            for key, child in value.items():
+                name = str(key).lower()
+                if isinstance(child, str) and any(tag in name for tag in AVATAR_URL_KEYS):
+                    if child.startswith("http"):
+                        candidates.append((name, child))
+                    elif child.startswith("//"):
+                        candidates.append((name, "https:" + child))
+                walk(child, depth + 1)
+        elif isinstance(value, (list, tuple)):
+            for child in value[:50]:
+                walk(child, depth + 1)
+
+    walk(payload)
+    if not candidates:
+        return None
+
+    def rank(item):
+        for index, tag in enumerate(AVATAR_URL_KEYS):
+            if tag in item[0]:
+                return index
+        return len(AVATAR_URL_KEYS)
+
+    return sorted(candidates, key=rank)[0][1]
+
+
+def fetch_avatar(url, timeout=AVATAR_TIMEOUT_SECONDS):
+    """Download one picture. Only ever called from the click handler's worker."""
+    request = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        data = response.read(AVATAR_MAX_BYTES + 1)
+    if not data:
+        raise RuntimeError("empty picture")
+    if len(data) > AVATAR_MAX_BYTES:
+        raise RuntimeError("picture too large")
+    return data
+
+
+def decode_avatar(data, display_size=AVATAR_DISPLAY_SIZE):
+    """PNG/GIF bytes for tk.PhotoImage(data=...); JPEG/WebP need Pillow."""
+    if data.startswith(b"\x89PNG\r\n\x1a\n") or data[:6] in (b"GIF87a", b"GIF89a"):
+        return data
+    try:
+        import io
+        from PIL import Image
+    except ImportError as error:
+        raise RuntimeError("Pillow is needed to show JPEG/WebP pictures") from error
+    with Image.open(io.BytesIO(data)) as image:
+        image.thumbnail((display_size, display_size))
+        output = io.BytesIO()
+        image.convert("RGBA").save(output, format="PNG")
+        return output.getvalue()
+
+
 class DesktopMonitor:
     # A friend must be missing this long before showing as offline.
     FRIEND_OFFLINE_GRACE_SECONDS = 60
@@ -2100,6 +2169,18 @@ class DesktopMonitor:
         self.alerts_loading = False
         self.alert_records = {}
         self.stats_window = None
+        # Profile pictures: fetched only on click, cached per creator.
+        self.picture_detached_var = tk.BooleanVar(value=True)
+        self.picture_window = None
+        self.picture_window_label = None
+        self.picture_frame = None
+        self.picture_frame_label = None
+        self.picture_label = None
+        self.picture_mode = None
+        self.picture_title = "Profile picture"
+        self.avatar_cache = {}
+        self.avatar_in_flight = set()
+        self.avatar_selected_key = None
         self.stats_loading = False
         self.stats_records = []
         self.stats_sort_key = "peak"
@@ -2155,6 +2236,8 @@ class DesktopMonitor:
         root.protocol("WM_DELETE_WINDOW", self.close)
         self._configure_style()
         self._build_widgets()
+        # Detached by default; untick 'Detach picture' at any time to dock it.
+        self._ensure_picture_container()
         if friend_error:
             self.status_label.configure(text=f"Friends unavailable: {friend_error}")
         self.reload_friends()
@@ -2281,6 +2364,7 @@ class DesktopMonitor:
 
         row = self._row(outer)
         self._check(row, "Auto", self.auto_refresh_var, self.reschedule_all)
+        self._check(row, "Detach picture", self.picture_detached_var, self._set_picture_detached)
         self.pull_button = ttk.Button(row, text="Pull now", command=self.pull_now, state="disabled")
         self.pull_button.pack(side="left")
         ttk.Button(row, text="Alerts", command=self.show_alert_history).pack(side="right")
@@ -2376,6 +2460,7 @@ class DesktopMonitor:
         self.tree.configure(displaycolumns=("creator", "rarity", "r2", "momentum"))
         self.tree.column("creator", width=135, stretch=False)
         self.tree.bind("<Double-1>", self.open_selected_stream)
+        self.tree.bind("<Button-1>", self.on_profile_click)
         self.tree.bind("<Button-3>", self.show_identity_menu)
         self.tree.bind("<Motion>", self._show_tooltip)
         self.tree.bind("<Leave>", self._hide_tooltip)
@@ -2389,6 +2474,7 @@ class DesktopMonitor:
             (("creator", "LIVE", 135), ("viewers", "VIEWERS", 72)),
         )
         self.viewers_tree.bind("<Double-1>", self.open_selected_stream)
+        self.viewers_tree.bind("<Button-1>", self.on_profile_click)
         self.viewers_tree.bind("<Button-3>", self.show_identity_menu)
 
     def _build_compact_leaderboard(self, parent, title, columns, headings):
@@ -3174,6 +3260,133 @@ class DesktopMonitor:
         self.reload_friends()
         self.request_render()
 
+    # ---------- profile pictures (lazy: nothing fetches until a click) ----------
+    def _ensure_picture_container(self):
+        """Show the picture in a detachable Toplevel or docked in the main window."""
+        detached = bool(self.picture_detached_var.get())
+        if detached:
+            if self.picture_window is None or not self.picture_window.winfo_exists():
+                win = tk.Toplevel(self.root)
+                win.title(self.picture_title)
+                win.geometry(f"{AVATAR_DISPLAY_SIZE + 40}x{AVATAR_DISPLAY_SIZE + 80}")
+                win.protocol("WM_DELETE_WINDOW", self._picture_window_closed)
+                self.picture_window = win
+                self.picture_window_label = ttk.Label(
+                    win, text="Click a profile to see their picture.",
+                    wraplength=AVATAR_DISPLAY_SIZE + 20,
+                )
+                self.picture_window_label.pack(fill="both", expand=True, padx=10, pady=10)
+            else:
+                self.picture_window.deiconify()
+            self.picture_label = self.picture_window_label
+            if self.picture_frame is not None:
+                self.picture_frame.pack_forget()
+        else:
+            if self.picture_frame is None:
+                self.picture_frame = ttk.Frame(self.root)
+                self.picture_frame_label = ttk.Label(
+                    self.picture_frame, text="Click a profile to see their picture.",
+                    wraplength=470,
+                )
+                self.picture_frame_label.pack(fill="x")
+            self.picture_frame.pack(side="bottom", fill="x", padx=10, pady=(0, 6))
+            self.picture_label = self.picture_frame_label
+            if self.picture_window is not None and self.picture_window.winfo_exists():
+                self.picture_window.withdraw()
+        self.picture_mode = "detached" if detached else "docked"
+
+    def _picture_window_closed(self):
+        # Closing the floating window docks it instead of losing it.
+        self.picture_detached_var.set(False)
+        self._set_picture_detached()
+
+    def _set_picture_detached(self):
+        self._ensure_picture_container()
+        self._restore_picture()
+
+    def _show_picture(self, photo):
+        self.picture_label.configure(image=photo, text="")
+        self.picture_label.image = photo
+
+    def _set_picture_text(self, message):
+        self.picture_label.configure(text=message, image="")
+        self.picture_label.image = None
+
+    def _restore_picture(self):
+        key = self.avatar_selected_key
+        if key is None or key not in self.avatar_cache:
+            return
+        photo = self.avatar_cache[key]
+        if photo is None:
+            self._set_picture_text("No picture available")
+        else:
+            self._show_picture(photo)
+
+    def on_profile_click(self, event):
+        iid = event.widget.identify_row(event.y)
+        if iid:
+            self.show_profile_picture(iid)
+
+    def show_profile_picture(self, iid):
+        """The ONLY place a picture is requested. Never called from render/refresh."""
+        room = self.visible_rooms.get(iid)
+        if room is None:
+            return
+        source = self.current_source
+        key, display, _handle, _nickname, _creator_id = identity_from_stream(source, {}, room)
+        self.avatar_selected_key = key
+        self.picture_title = f"Profile picture - {display}"
+        self._ensure_picture_container()
+        if self.picture_window is not None and self.picture_window.winfo_exists():
+            self.picture_window.title(self.picture_title)
+        if key in self.avatar_cache:
+            self._restore_picture()
+            return
+        if key in self.avatar_in_flight:
+            self._set_picture_text(f"Loading picture for {display}...")
+            return
+        identifier = iid.split("-", 1)[1]
+        stream = next(
+            (item for item in self.state[source]["streams"]
+             if room_identifier(stream_room(item, source), item) == identifier),
+            None,
+        )
+        url = avatar_url(room) or avatar_url(stream)
+        if not url:
+            self.avatar_cache[key] = None
+            self._set_picture_text(f"No picture in feed data for {display}")
+            return
+        self.avatar_in_flight.add(key)
+        self._set_picture_text(f"Loading picture for {display}...")
+        self._diag(f"{source}: fetching picture for {display}")
+        self._background(
+            lambda: fetch_avatar(url),
+            lambda data, error: self._on_avatar(key, data, error),
+        )
+
+    def _on_avatar(self, key, data, error):
+        """Runs on the UI thread via the ui_queue; keep the PhotoImage alive."""
+        self.avatar_in_flight.discard(key)
+        photo = None
+        if error is None:
+            try:
+                photo = tk.PhotoImage(data=decode_avatar(data))
+                factor = max(1, math.ceil(max(photo.width(), photo.height()) / AVATAR_DISPLAY_SIZE))
+                if factor > 1:
+                    photo = photo.subsample(factor, factor)
+            except Exception as failure:
+                error = str(failure)
+                photo = None
+        self.avatar_cache[key] = photo
+        if self.avatar_selected_key != key:
+            return
+        if error:
+            self._set_picture_text(f"Could not load picture: {str(error)[:120]}")
+        elif photo is None:
+            self._set_picture_text("Could not load picture")
+        else:
+            self._show_picture(photo)
+
     def show_identity_menu(self, event):
         tree = event.widget
         iid = tree.identify_row(event.y)
@@ -3195,6 +3408,7 @@ class DesktopMonitor:
                 command=lambda: self._set_flags(*who, friend=True, blocked=False, share_url=url),
             )
         menu.add_command(label="Block", command=lambda: self._set_flags(*who, blocked=True))
+        menu.add_command(label="Show profile picture", command=lambda: self.show_profile_picture(iid))
         menu.add_separator()
         menu.add_command(
             label="Open in new window",
@@ -3597,6 +3811,8 @@ class DesktopMonitor:
         self.closed = True
         for source in SOURCES:
             self._cancel_scheduled(source)
+        if self.picture_window is not None and self.picture_window.winfo_exists():
+            self.picture_window.destroy()
         client = self.backend or self.connecting
         if client:
             client.close()
