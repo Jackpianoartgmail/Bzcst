@@ -1,10 +1,15 @@
 import json
 import sqlite3
+import sys
 import numpy as np
 import matplotlib.pyplot as plt
 import hotness
 
 CHUNK = 200_000
+# Default keeps the original 0.5-99.5% clipping so the baseline printout is comparable.
+# --full-range fits on every row, including the top 0.5% of viewers and age.
+FULL_RANGE = "--full-range" in sys.argv[1:]
+TOP_PERCENTILE = 100.0 if FULL_RANGE else 99.5
 
 con = sqlite3.connect("model.sqlite3")
 rows = con.execute("""
@@ -32,8 +37,8 @@ weight = 1.0 / counts[inverse]
 
 def fit(mask):
     params = {
-        "size_range": np.percentile(size_log[mask], [0.5, 99.5]).tolist(),
-        "age_range": np.percentile(age_log[mask], [0.5, 99.5]).tolist(),
+        "size_range": np.percentile(size_log[mask], [0.5, TOP_PERCENTILE]).tolist(),
+        "age_range": np.percentile(age_log[mask], [0.5, TOP_PERCENTILE]).tolist(),
         "size_mean": float(size_log[mask].mean()), "size_sd": float(size_log[mask].std()),
         "age_mean": float(age_log[mask].mean()), "age_sd": float(age_log[mask].std()),
         "coefficients": {},
@@ -62,6 +67,7 @@ def fit(mask):
 
 # Test honestly: fit on the earlier 70% of streams, check on the later 30%
 train = session < int(len(codes) * 0.7)
+print(f"mode: {'full range (top 0.5% included)' if FULL_RANGE else 'baseline (top 0.5% clipped)'}")
 print(f"{len(rows):,} rows, {len(codes):,} streams, {np.mean(rate == 0):.0%} of rows had no arrivals")
 print("fitting on earlier streams")
 model = fit(train)
@@ -70,6 +76,10 @@ test = ~train
 predicted = hotness.lines(viewers[test], age[test], model)
 above_hot = y[test] > predicted[:, 1]
 above_top = y[test] > predicted[:, 2]
+old_clip = (viewers >= 470) | (age / 60 >= 15)
+tail = old_clip[test]
+print(f"\nRows above the old clip (470 viewers or 15 min): {old_clip.sum():,} of {len(rows):,} "
+      f"({old_clip.mean():.1%}); in later streams: {tail.sum():,} of {test.sum():,}")
 print("\nLater streams above each line (targets: 10% and 1%)")
 size_bands = [1, 30, 100, 300, 1000, 3000, np.inf]
 age_bands = [0, 2, 5, 15, 60, np.inf]
@@ -83,9 +93,22 @@ for a_lo, a_hi in zip(age_bands, age_bands[1:]):
                   f"{np.average(above_hot[cell], weights=w):.1%}  "
                   f"{np.average(above_top[cell], weights=w):.1%}")
 
+for label, cell in (("above 470 viewers", viewers[test] >= 470),
+                    ("above 15 min", age[test] / 60 >= 15),
+                    ("above 470 viewers OR 15 min", tail),
+                    ("above 1000 viewers", viewers[test] >= 1000)):
+    if cell.sum() >= 50:
+        w = weight[test][cell]
+        print(f"  tail {label}, {cell.sum():,} rows: "
+              f"{np.average(above_hot[cell], weights=w):.1%}  "
+              f"{np.average(above_top[cell], weights=w):.1%}")
+
 print("\nfitting on everything")
 final = fit(np.ones(len(rows), bool))
-with open("model.json", "w") as handle:
+print(f"final clip: {10 ** final['size_range'][1]:.0f} viewers, "
+      f"{10 ** final['age_range'][1]:.1f} min")
+suffix = "_full" if FULL_RANGE else ""
+with open(f"model{suffix}.json", "w") as handle:
     json.dump(final, handle, indent=2)
 
 
@@ -122,5 +145,5 @@ axes[0].set_yticks(np.log1p(ticks), [str(t) for t in ticks])
 axes[0].set_ylabel("new viewers per minute")
 axes[0].legend()
 plt.tight_layout()
-plt.savefig("model.png", dpi=150)
+plt.savefig(f"model{suffix}.png", dpi=150)
 plt.show()
