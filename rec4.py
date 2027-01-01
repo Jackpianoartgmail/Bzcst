@@ -17,6 +17,7 @@ BG, CARD, GREY, TEXT, MUTED = "#0f1117", "#1a1d27", "#2b3040", "#eef0f6", "#8d94
 RED, BLUE, GREEN, AMBER = "#d93f4c", "#3f6fe0", "#238a5c", "#f5b84b"
 BUSY = ("starting", "recording", "stopping", "queued", "processing")
 MAX_RECORDINGS = 4            # never more than this many windows being captured at once
+SETTLE_SECONDS = 2.0          # gfxcapture locks the window size it starts at, so wait for it to stop changing first
 SELECT = "#2f4b7c"            # highlight for pending rows picked with drag-select
 try:
     ctypes.windll.shcore.SetProcessDpiAwareness(2)
@@ -35,6 +36,7 @@ user32.GetAncestor.argtypes, user32.GetAncestor.restype = [W.HWND, W.UINT], W.HW
 user32.GetWindow.argtypes, user32.GetWindow.restype = [W.HWND, W.UINT], W.HWND
 user32.GetClassNameW.argtypes = user32.GetWindowTextW.argtypes = [W.HWND, W.LPWSTR, ctypes.c_int]
 user32.GetWindowThreadProcessId.argtypes = [W.HWND, ctypes.POINTER(W.DWORD)]
+user32.GetWindowRect.argtypes, user32.GetWindowRect.restype = [W.HWND, ctypes.POINTER(W.RECT)], W.BOOL
 kernel32.OpenProcess.argtypes, kernel32.OpenProcess.restype = [W.DWORD, W.BOOL, W.DWORD], W.HANDLE
 kernel32.QueryFullProcessImageNameW.argtypes = [W.HANDLE, W.DWORD, W.LPWSTR, ctypes.POINTER(W.DWORD)]
 kernel32.CloseHandle.argtypes = [W.HANDLE]
@@ -127,6 +129,8 @@ class Row:
         self.stamp = self.tag = ""
         self.selected = False     # picked by drag-select (pending rows only)
         self.auto = False         # waiting to start recording automatically
+        self.rect = None          # last window size seen, for settle detection
+        self.stable_since = None  # when the current size was first seen
         self.frame = tk.Frame(app.root, bg=CARD)
         self.buttons = tk.Frame(self.frame, bg=CARD)
         self.buttons.pack(side="right", padx=4)
@@ -140,6 +144,33 @@ class Row:
         return self.base + ext
     def alive(self):
         return bool(self.hwnd and user32.IsWindow(self.hwnd))
+    def window_size(self):
+        """Current window size (w, h), or None if minimised/gone. Position is ignored:
+        moving a window does not change the captured aspect, resizing does."""
+        if not self.hwnd or user32.IsIconic(self.hwnd):
+            return None
+        rect = W.RECT()
+        if not user32.GetWindowRect(self.hwnd, ctypes.byref(rect)):
+            return None
+        return (rect.right - rect.left, rect.bottom - rect.top)
+    def settled(self):
+        """Update settle tracking; True once the size has held for SETTLE_SECONDS.
+        gfxcapture fixes its output canvas to the size it starts at (default
+        resize_mode=crop), so starting while Chrome is still at its small square
+        opening size would lock that square aspect into the whole video."""
+        size = self.window_size()
+        if size is None:
+            self.rect, self.stable_since = None, None
+            return False
+        if size != self.rect:
+            self.rect, self.stable_since = size, time.time()
+            return False
+        return time.time() - self.stable_since >= SETTLE_SECONDS
+    def is_settled(self):
+        """Pure check for display: has the current size held long enough?"""
+        size = self.window_size()
+        return (size is not None and size == self.rect and self.stable_since is not None
+                and time.time() - self.stable_since >= SETTLE_SECONDS)
     def save_meta(self):
         with open(self.path(".raw.json"), "w", encoding="utf-8") as f:
             json.dump({"title": self.title, "offset": self.offset, "seconds": self.seconds}, f)
@@ -172,6 +203,8 @@ class Row:
             if auto:
                 return            # e.g. minimised: retried on the next tick
             return messagebox.showerror(APP, problem)
+        if auto and not self.settled():
+            return            # window still opening/resizing: retried on the next tick
         try:
             folder = app.folder.get()
             os.makedirs(folder, exist_ok=True)
@@ -377,6 +410,8 @@ class Row:
         }[self.state]
         if alive and user32.IsIconic(self.hwnd) and self.state in ("idle", "recording"):
             text, color = "MINIMISED: picture is frozen", AMBER
+        elif self.state == "idle" and self.auto and not self.is_settled():
+            text, color = "Waiting for window size to settle…", AMBER
         self.name.config(text=self.title)
         self.info.config(text=text, fg=color)
 # ---------------- App ----------------
@@ -688,7 +723,7 @@ class App:
             for hwnd, title in windows.items():
                 if hwnd not in used and hwnd not in self.hidden and hwnd not in self.baseline and not filtered(title):
                     row = Row(self, title, hwnd)
-                    row.auto = True           # start recording right away
+                    row.auto = True           # start recording once the window size settles
                     self.rows.append(row)
             for row in self.rows:
                 if row.auto and row.state == "idle":
