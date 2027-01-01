@@ -588,11 +588,6 @@ def odds_label(odds):
     return f"1 in {odds_value(odds)}"
 
 
-def r2_multiplier_text(odds):
-    """R2 is shown as a multiplier, e.g. 500x. Colour bands still use the same odds number."""
-    return f"{odds_value(odds)}x"
-
-
 def rarity_odds(support, exceeding):
     odds = (support + 1) / (exceeding + 1)
     open_ended = exceeding == 0
@@ -2707,7 +2702,7 @@ class DesktopMonitor:
         text, r1_band = "—", None
         r2 = row.get("r2", {}) if row else {}
         r2_current = r2.get("current")
-        r2_text = r2_multiplier_text(r2_current) if r2_current is not None else "—"
+        r2_text = odds_value(r2_current) if r2_current is not None else "—"
         momentum = (row["assessment"].get("momentum") if row else None) or {}
         momentum_text = rarity_value(momentum.get("support"), momentum.get("exceeding")) or "—"
         if rarity:
@@ -2866,7 +2861,7 @@ class DesktopMonitor:
             r2 = row.get("r2", {})
             current = r2.get("current")
             jump = r2.get("jump") or 0
-            text = f"R2 current: {r2_multiplier_text(current) if current is not None else '—'}"
+            text = f"R2 current: {odds_value(current) if current is not None else '—'}"
             if jump > 0:
                 text += f"\nJump: {jump:.2f}x"
             self.tooltip_label.configure(text=text, foreground=r2_rarity_band(current))
@@ -3246,20 +3241,16 @@ class DesktopMonitor:
             return
         window = tk.Toplevel(self.root)
         window.title("Alert history")
-        window.geometry("1080x520")
+        window.geometry("860x520")
         window.attributes("-topmost", bool(self.topmost_var.get()))
         self.history_window = window
-        columns = ("creator", "type", "reason", "source", "time", "confidence", "state", "outcome")
-        headings = ("NAME", "ALERT TYPE", "ALERT THRESHOLD", "SOURCE", "TIME", "CONFIDENCE", "STATE", "OUTCOME")
+        columns = ("time", "source", "creator", "type", "confidence", "state", "reason", "outcome")
         self.alert_tree = ttk.Treeview(window, columns=columns, show="headings", selectmode="browse")
-        for name, heading, width in zip(columns, headings, (150, 100, 330, 90, 70, 90, 70, 90)):
-            self.alert_tree.heading(name, text=heading)
+        for name, width in zip(columns, (70, 100, 110, 90, 90, 70, 230, 90)):
+            self.alert_tree.heading(name, text=name.upper())
             self.alert_tree.column(name, width=width, anchor="w")
         self.alert_tree.pack(fill="both", expand=True)
-        # NAME is a link: one click opens the stream. Other columns: double-click opens it.
-        self.alert_tree.bind("<Button-1>", self.alert_name_click)
-        self.alert_tree.bind("<Motion>", self.alert_name_hover)
-        self.alert_tree.bind("<Double-1>", self.alert_double_click)
+        self.alert_tree.bind("<Double-1>", lambda _event: self.act_on_alert("opened"))
         buttons = ttk.Frame(window, padding=6)
         buttons.pack(fill="x")
         ttk.Button(buttons, text="Open", command=lambda: self.act_on_alert("opened")).pack(side="left")
@@ -3301,11 +3292,9 @@ class DesktopMonitor:
             future = json.loads(alert["outcome_json"] or "{}").get("observed_future_peak")
             self.alert_records[iid] = alert
             self.alert_tree.insert("", "end", iid=iid, values=(
-                alert["handle"] or alert["nickname"] or "LIVE",
-                alert["alert_type"], alert["reason"],
-                "BUZZCAST" if alert["source"] == SOURCE_BUZZCAST else "TIKTOK",
                 datetime.fromtimestamp(alert["created_at"]).strftime("%H:%M:%S"),
-                alert["confidence"], alert["state"],
+                alert["source"], alert["handle"] or alert["nickname"] or "LIVE",
+                alert["alert_type"], alert["confidence"], alert["state"], alert["reason"],
                 "unknown" if future is None else f"peak {future:,}",
             ))
         kept = [item for item in selected if item in self.alert_records]
@@ -3313,29 +3302,6 @@ class DesktopMonitor:
             self.alert_tree.selection_set(kept)
         self.alert_tree.yview_moveto(position)
         self.evaluation_label.configure(text=summary)
-
-    def alert_name_click(self, event):
-        if self.alert_tree.identify_column(event.x) != "#1":
-            return
-        iid = self.alert_tree.identify_row(event.y)
-        if not iid:
-            return
-        # A double-click sends two clicks; open the stream only once.
-        now = time.monotonic()
-        last_iid, last_at = getattr(self, "_last_name_click", (None, 0))
-        self._last_name_click = (iid, now)
-        if iid == last_iid and now - last_at < 0.5:
-            return
-        self.alert_tree.selection_set(iid)
-        self.act_on_alert("opened")
-
-    def alert_name_hover(self, event):
-        on_link = self.alert_tree.identify_column(event.x) == "#1" and self.alert_tree.identify_row(event.y)
-        self.alert_tree.configure(cursor="hand2" if on_link else "")
-
-    def alert_double_click(self, event):
-        if self.alert_tree.identify_column(event.x) != "#1":
-            self.act_on_alert("opened")
 
     def act_on_alert(self, action):
         selected = self.alert_tree.selection()
